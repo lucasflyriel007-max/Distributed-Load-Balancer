@@ -1,48 +1,46 @@
 # Distributed Load Balancer
 
-A distributed HTTP load balancer built with Go. It distributes incoming requests across multiple backend servers using a Least Connections strategy, with Round Robin as a tie-breaker.
+A distributed HTTP load balancer built with Go. The system distributes incoming requests across multiple backend instances and handles backend failures through health checks and automatic failover.
 
 ## Features
 
-- Least Connections load balancing
-- Backend health checks and automatic unhealthy-node exclusion
-- Request retries for eligible requests
-- Configurable timeouts and graceful shutdown
-- Prometheus metrics and Grafana dashboards
-- Docker Compose deployment
+- **Load Balancing:** Distributes incoming HTTP traffic across backend instances.
+- **Health Checks:** Detects unavailable backend instances.
+- **Automatic Failover:** Excludes unhealthy backends from request distribution.
+- **Fault Tolerance:** Continues serving requests when individual backends fail.
+- **Automated Testing:** Go test suite for application functionality.
+- **CI/CD:** GitHub Actions automates testing and build verification.
+- **Monitoring:** Prometheus metrics and Grafana dashboards.
+- **Alerting:** Prometheus alerts for backend failures and system conditions.
+- **Containerization:** Docker and Docker Compose.
 
 ## Architecture
 
-The load balancer receives HTTP requests and forwards them to available backend instances. Health checks monitor backend availability, while Prometheus collects metrics for monitoring through Grafana.
+The system consists of a Go load balancer, multiple backend instances, and a monitoring stack.
+
+- **Load Balancer:** Handles incoming requests and backend selection.
+- **Backends:** Process requests independently.
+- **Prometheus:** Collects application metrics.
+- **Grafana:** Displays traffic, latency, errors, connections, and backend health.
 
 ## Tech Stack
 
-- **Language:** Go
-- **Monitoring:** Prometheus, Grafana
-- **Deployment:** Docker, Docker Compose
-- **Testing:** Go testing package
+Go · Docker · Docker Compose · Prometheus · Grafana · GitHub Actions
 
-## Run Locally
+## Getting Started
+
+Start the environment:
 
 ```bash
-git clone https://github.com/khaledabbassi92/distributed-lb.git
-cd distributed-lb
 docker compose up --build
 ```
 
-The load balancer is available at `http://localhost:8080`.
+Run tests locally:
 
-Grafana: `http://localhost:3000`  
-Prometheus: `http://localhost:9090`
-
-Default Grafana credentials: `admin / admin`.
-
-## Project Structure
-
-```text
-cmd/          Application entry points
-internal/     Load balancing, health checks, configuration
-config/       Environment configurations
-monitoring/   Prometheus and Grafana configuration
+```bash
+go test ./...
 ```
 
+## Monitoring
+
+Grafana provides visibility into request throughput, P95 latency, error rates, backend availability, active connections, and firing alerts.
