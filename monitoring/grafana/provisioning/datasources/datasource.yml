@@ -10,3 +10,14 @@ datasources:
     editable: true
     jsonData:
       timeInterval: 5s
+      manageAlerts: true
+
+  - name: Alertmanager
+    uid: alertmanager
+    type: alertmanager
+    access: proxy
+    url: http://alertmanager:9093
+    editable: true
+    jsonData:
+      implementation: prometheus
+      handleGrafanaManagedAlerts: false

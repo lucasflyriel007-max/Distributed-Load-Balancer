@@ -1,6 +1,8 @@
 package balancer
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -17,6 +19,10 @@ type Options struct {
 	MaxAttempts         int
 	HealthCheckInterval time.Duration
 	HealthCheckTimeout  time.Duration
+
+	// OnAttempt is optional. It is called after every backend attempt
+	// (not for client disconnects).
+	OnAttempt func(backend string, duration time.Duration, failed bool)
 }
 
 func DefaultOptions() Options {
@@ -27,9 +33,16 @@ func DefaultOptions() Options {
 	}
 }
 
+type statusError struct{ code int }
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("backend returned status %d", e.code)
+}
+
 type Balancer struct {
-	servers []*health.Backend
-	options Options
+	servers   []*health.Backend
+	options   Options
+	transport *http.Transport
 
 	counter uint64
 
@@ -56,9 +69,16 @@ func NewWithOptions(
 		return nil, fmt.Errorf("health check durations must be positive")
 	}
 
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 64
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.ResponseHeaderTimeout = 30 * time.Second
+
 	b := &Balancer{
-		stopCh:  make(chan struct{}),
-		options: options,
+		stopCh:    make(chan struct{}),
+		options:   options,
+		transport: transport,
 	}
 
 	for _, address := range backendURLs {
@@ -120,6 +140,7 @@ func (b *Balancer) Close() {
 		log.Println("Stopping load balancer background workers...")
 		close(b.stopCh)
 		b.monitorWg.Wait()
+		b.transport.CloseIdleConnections()
 		log.Println("All background workers stopped.")
 	})
 }
@@ -206,6 +227,9 @@ func (b *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if attempt == 1 {
 				http.Error(w, "No healthy backend available",
 					http.StatusServiceUnavailable)
+			} else {
+				http.Error(w, "Unable to reach a healthy backend",
+					http.StatusBadGateway)
 			}
 			return
 		}
@@ -213,6 +237,7 @@ func (b *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		attempted[server] = true
 
 		var proxyErr error
+		clientGone := false
 
 		func() {
 			defer server.DecrActiveConn()
@@ -234,30 +259,63 @@ func (b *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			)
 
 			proxy := httputil.NewSingleHostReverseProxy(target)
+			proxy.Transport = b.transport
+
+			// Returning an error here happens before anything is written
+			// to the client, so GET/HEAD requests can be retried.
+			proxy.ModifyResponse = func(resp *http.Response) error {
+				switch resp.StatusCode {
+				case http.StatusBadGateway,
+					http.StatusServiceUnavailable,
+					http.StatusGatewayTimeout:
+					return &statusError{code: resp.StatusCode}
+				}
+				return nil
+			}
 
 			proxy.ErrorHandler = func(
-				rw http.ResponseWriter,
-				req *http.Request,
+				_ http.ResponseWriter,
+				_ *http.Request,
 				err error,
 			) {
 				proxyErr = err
 			}
 
 			server.IncrRequests()
-			proxy.ServeHTTP(w, r)
 
-			if proxyErr != nil {
+			start := time.Now()
+			proxy.ServeHTTP(w, r)
+			elapsed := time.Since(start)
+
+			clientGone = r.Context().Err() != nil ||
+				errors.Is(proxyErr, context.Canceled)
+
+			if clientGone {
+				// Client hung up: not the backend's fault.
+				return
+			}
+
+			failed := proxyErr != nil
+
+			if b.options.OnAttempt != nil {
+				b.options.OnAttempt(server.URL, elapsed, failed)
+			}
+
+			if failed {
 				server.IncrErrors()
-				server.SetAlive(false)
+
+				var se *statusError
+				if !errors.As(proxyErr, &se) {
+					// Transport failure: take it out of rotation until
+					// the next health check. A 5xx alone does not.
+					server.SetAlive(false)
+				}
+
 				log.Printf("Backend %s failed: %v", target.Host, proxyErr)
 			}
 		}()
 
-		if r.Context().Err() != nil {
-			return
-		}
-
-		if proxyErr == nil {
+		if clientGone || proxyErr == nil {
 			return
 		}
 

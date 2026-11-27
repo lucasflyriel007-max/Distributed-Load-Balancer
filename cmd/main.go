@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"distributed-lb/internal/balancer"
+	"distributed-lb/internal/config"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -36,38 +38,69 @@ var (
 		[]string{"method"},
 	)
 
-	backendAlive = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: "backend_health",
-			Help: "Backend health: 1 means healthy, 0 means unhealthy.",
-		},
-		[]string{"backend"},
-	)
-
-	backendRequests = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: "backend_requests",
-			Help: "Cumulative requests forwarded to each backend.",
-		},
-		[]string{"backend"},
-	)
-
-	backendErrors = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: "backend_errors",
-			Help: "Cumulative backend errors.",
-		},
-		[]string{"backend"},
-	)
-
-	activeConnections = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: "backend_active_connections",
-			Help: "Current active connections per backend.",
+	backendDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "backend_request_duration_seconds",
+			Help:    "Duration of individual attempts against a backend.",
+			Buckets: prometheus.DefBuckets,
 		},
 		[]string{"backend"},
 	)
 )
+
+// backendCollector exposes per-backend state at scrape time.
+type backendCollector struct {
+	lb       *balancer.Balancer
+	health   *prometheus.Desc
+	requests *prometheus.Desc
+	errors   *prometheus.Desc
+	active   *prometheus.Desc
+}
+
+func newBackendCollector(lb *balancer.Balancer) *backendCollector {
+	labels := []string{"backend"}
+
+	return &backendCollector{
+		lb: lb,
+		health: prometheus.NewDesc("backend_health",
+			"Backend health: 1 means healthy, 0 means unhealthy.",
+			labels, nil),
+		requests: prometheus.NewDesc("backend_requests",
+			"Total requests forwarded to each backend.",
+			labels, nil),
+		errors: prometheus.NewDesc("backend_errors",
+			"Total backend errors (transport failures and 502/503/504).",
+			labels, nil),
+		active: prometheus.NewDesc("backend_active_connections",
+			"Current active connections per backend.",
+			labels, nil),
+	}
+}
+
+func (c *backendCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.health
+	ch <- c.requests
+	ch <- c.errors
+	ch <- c.active
+}
+
+func (c *backendCollector) Collect(ch chan<- prometheus.Metric) {
+	for _, s := range c.lb.Stats() {
+		alive := 0.0
+		if s.Alive {
+			alive = 1.0
+		}
+
+		ch <- prometheus.MustNewConstMetric(
+			c.health, prometheus.GaugeValue, alive, s.URL)
+		ch <- prometheus.MustNewConstMetric(
+			c.requests, prometheus.CounterValue, float64(s.Requests), s.URL)
+		ch <- prometheus.MustNewConstMetric(
+			c.errors, prometheus.CounterValue, float64(s.Errors), s.URL)
+		ch <- prometheus.MustNewConstMetric(
+			c.active, prometheus.GaugeValue, float64(s.ActiveConn), s.URL)
+	}
+}
 
 type responseRecorder struct {
 	http.ResponseWriter
@@ -99,9 +132,7 @@ func instrument(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 
-		recorder := &responseRecorder{
-			ResponseWriter: w,
-		}
+		recorder := &responseRecorder{ResponseWriter: w}
 
 		next.ServeHTTP(recorder, r)
 
@@ -121,25 +152,28 @@ func instrument(next http.Handler) http.Handler {
 }
 
 func main() {
-	prometheus.MustRegister(
-		httpRequests,
-		httpDuration,
-		backendAlive,
-		backendRequests,
-		backendErrors,
-		activeConnections,
-	)
+	prometheus.MustRegister(httpRequests, httpDuration, backendDuration)
 
-	backends := []string{
-		"http://backend1:8081",
-		"http://backend2:8082",
-		"http://backend3:8083",
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("failed to load configuration: %v", err)
 	}
 
-	lb, err := balancer.New(backends)
+	opts := balancer.Options{
+		MaxAttempts:         cfg.Balancer.MaxAttempts,
+		HealthCheckInterval: cfg.Balancer.HealthCheckInterval.Value(),
+		HealthCheckTimeout:  cfg.Balancer.HealthCheckTimeout.Value(),
+		OnAttempt: func(backend string, d time.Duration, failed bool) {
+			backendDuration.WithLabelValues(backend).Observe(d.Seconds())
+		},
+	}
+
+	lb, err := balancer.NewWithOptions(cfg.Backends, opts)
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	prometheus.MustRegister(newBackendCollector(lb))
 
 	mux := http.NewServeMux()
 
@@ -148,33 +182,18 @@ func main() {
 		_ = json.NewEncoder(w).Encode(lb.Stats())
 	})
 
-	mux.Handle("/metrics", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for _, stats := range lb.Stats() {
-			backend := stats.URL
-
-			healthValue := 0.0
-			if stats.Alive {
-				healthValue = 1.0
-			}
-
-			backendAlive.WithLabelValues(backend).Set(healthValue)
-			backendRequests.WithLabelValues(backend).Set(float64(stats.Requests))
-			backendErrors.WithLabelValues(backend).Set(float64(stats.Errors))
-			activeConnections.WithLabelValues(backend).Set(float64(stats.ActiveConn))
-		}
-
-		promhttp.Handler().ServeHTTP(w, r)
-	}))
-
+	mux.Handle("/metrics", promhttp.Handler())
 	mux.Handle("/", instrument(lb))
 
+	addr := fmt.Sprintf(":%d", cfg.Server.Port)
+
 	server := &http.Server{
-		Addr:              ":8080",
+		Addr:              addr,
 		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		ReadHeaderTimeout: cfg.Timeouts.ReadHeader.Value(),
+		ReadTimeout:       cfg.Timeouts.Read.Value(),
+		WriteTimeout:      cfg.Timeouts.Write.Value(),
+		IdleTimeout:       cfg.Timeouts.Idle.Value(),
 	}
 
 	signalCtx, stopSignals := signal.NotifyContext(
@@ -187,9 +206,10 @@ func main() {
 	serverErrors := make(chan error, 1)
 
 	go func() {
-		log.Println("Load balancer starting on :8080")
-		log.Println("Metrics available on :8080/metrics")
-		log.Println("Statistics available on :8080/stats")
+		log.Printf("Load balancer starting on %s", addr)
+		log.Printf("Metrics available on %s/metrics", addr)
+		log.Printf("Statistics available on %s/stats", addr)
+		log.Printf("Loaded %d backends", len(cfg.Backends))
 
 		serverErrors <- server.ListenAndServe()
 	}()
@@ -208,7 +228,7 @@ func main() {
 
 	shutdownCtx, cancel := context.WithTimeout(
 		context.Background(),
-		15*time.Second,
+		cfg.Server.ShutdownTimeout.Value(),
 	)
 
 	if err := server.Shutdown(shutdownCtx); err != nil {

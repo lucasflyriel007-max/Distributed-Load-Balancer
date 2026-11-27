@@ -30,6 +30,18 @@ jobs:
       - name: Show coverage
         run: go tool cover -func=coverage.out
 
+      - name: Validate Prometheus rules
+        run: >
+          docker run --rm --entrypoint promtool
+          -v ${{ github.workspace }}/monitoring:/m
+          prom/prometheus:v3.5.0 check rules /m/alerts.yml
+
+      - name: Validate Alertmanager config
+        run: >
+          docker run --rm --entrypoint amtool
+          -v ${{ github.workspace }}/monitoring:/m
+          prom/alertmanager:v0.28.1 check-config /m/alertmanager.yml
+
       - name: Upload coverage report
         uses: actions/upload-artifact@v4
         with:

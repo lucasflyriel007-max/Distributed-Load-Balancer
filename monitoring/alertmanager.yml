@@ -1,0 +1,25 @@
+route:
+  receiver: default
+  group_by: [alertname, backend]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: default
+      repeat_interval: 1h
+
+receivers:
+  - name: default
+    # Alerts are shown in Grafana. To also notify externally, add e.g.:
+    # slack_configs:
+    #   - api_url: https://hooks.slack.com/services/XXX
+    #     channel: "#alerts"
+    # webhook_configs:
+    #   - url: http://your-service/alerts
+
+inhibit_rules:
+  - source_matchers: [alertname="LoadBalancerDown"]
+    target_matchers: [alertname=~"AllBackendsDown|BackendDown|BackendErrors|HighHTTPErrorRate|HighLatency|BackendHighLatency"]
+  - source_matchers: [alertname="AllBackendsDown"]
+    target_matchers: [alertname=~"BackendDown|BackendErrors|BackendHighLatency"]

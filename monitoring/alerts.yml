@@ -4,12 +4,21 @@ groups:
 
       - alert: LoadBalancerDown
         expr: up{job="distributed-load-balancer"} == 0
-        for: 10s
+        for: 15s
         labels:
           severity: critical
         annotations:
           summary: "Load balancer is DOWN"
           description: "Prometheus cannot scrape the load balancer."
+
+      - alert: AllBackendsDown
+        expr: (sum(backend_health) == 0) or absent(backend_health)
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "ALL BACKENDS ARE DOWN"
+          description: "The load balancer has no healthy backends (or is not reporting any)."
 
       - alert: BackendDown
         expr: backend_health == 0
@@ -17,47 +26,39 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "Backend is DOWN"
-          description: "Backend {{ $labels.backend }} is unhealthy."
+          summary: "Backend {{ $labels.backend }} is DOWN"
+          description: "Backend {{ $labels.backend }} has been failing health checks for 15s."
 
-      - alert: AllBackendsDown
-        expr: sum(backend_health) == 0
-        for: 10s
-        labels:
-          severity: critical
-        annotations:
-          summary: "ALL BACKENDS ARE DOWN"
-          description: "The load balancer has no healthy backends."
-
-      - alert: HighBackendErrors
-        expr: delta(backend_errors[5m]) > 5
+      - alert: BackendErrors
+        expr: increase(backend_errors[5m]) > 5
         for: 1m
         labels:
           severity: warning
         annotations:
-          summary: "High backend errors"
-          description: "Backend {{ $labels.backend }} has accumulated more than 5 additional errors."
+          summary: "Backend {{ $labels.backend }} is producing errors"
+          description: "{{ $labels.backend }} had more than 5 errors in the last 5 minutes."
 
       - alert: HighHTTPErrorRate
         expr: |
-          sum(rate(http_requests_total{status=~"5.."}[5m]))
-          /
-          clamp_min(sum(rate(http_requests_total[5m])), 0.001)
-          > 0.05
+          (
+            sum(rate(http_requests_total{status=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total[5m]))
+          ) > 0.05
+          and
+          sum(rate(http_requests_total[5m])) > 0.1
         for: 2m
         labels:
           severity: warning
         annotations:
           summary: "High HTTP error rate"
-          description: "More than 5% of HTTP requests are failing."
+          description: "More than 5% of requests are returning 5xx."
 
       - alert: HighLatency
         expr: |
           histogram_quantile(
             0.95,
-            sum by (le) (
-              rate(http_request_duration_seconds_bucket[5m])
-            )
+            sum by (le) (rate(http_request_duration_seconds_bucket[5m]))
           ) > 1
         for: 2m
         labels:
@@ -65,3 +66,16 @@ groups:
         annotations:
           summary: "High request latency"
           description: "95th percentile response time exceeds 1 second."
+
+      - alert: BackendHighLatency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, backend) (rate(backend_request_duration_seconds_bucket[5m]))
+          ) > 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Backend {{ $labels.backend }} is slow"
+          description: "p95 latency for {{ $labels.backend }} exceeds 1 second."
