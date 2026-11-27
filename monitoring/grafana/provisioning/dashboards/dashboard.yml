@@ -1,0 +1,12 @@
+
+apiVersion: 1
+
+providers:
+  - name: Distributed Load Balancer
+    orgId: 1
+    folder: Distributed Systems
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

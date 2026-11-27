@@ -1,0 +1,75 @@
+
+services:
+  loadbalancer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: distributed-lb:latest
+    ports:
+      - "8080:8080"
+    depends_on:
+      - backend1
+      - backend2
+      - backend3
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  backend1:
+    image: distributed-lb:latest
+    command: ["/app/backend"]
+    environment:
+      PORT: "8081"
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  backend2:
+    image: distributed-lb:latest
+    command: ["/app/backend"]
+    environment:
+      PORT: "8082"
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  backend3:
+    image: distributed-lb:latest
+    command: ["/app/backend"]
+    environment:
+      PORT: "8083"
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+      - ./monitoring:/etc/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+    depends_on:
+      - loadbalancer
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:
+  grafana_data:
