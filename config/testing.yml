@@ -1,0 +1,19 @@
+
+server:
+  port: 8080
+  shutdown_timeout: 5s
+
+timeouts:
+  read_header: 2s
+  read: 5s
+  write: 10s
+  idle: 15s
+
+balancer:
+  max_attempts: 2
+  health_check_interval: 1s
+  health_check_timeout: 500ms
+
+backends:
+  - http://localhost:8081
+  - http://localhost:8082

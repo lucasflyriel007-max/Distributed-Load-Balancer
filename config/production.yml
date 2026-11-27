@@ -1,0 +1,20 @@
+
+server:
+  port: 8080
+  shutdown_timeout: 15s
+
+timeouts:
+  read_header: 5s
+  read: 15s
+  write: 30s
+  idle: 60s
+
+balancer:
+  max_attempts: 3
+  health_check_interval: 5s
+  health_check_timeout: 2s
+
+backends:
+  - http://backend1:8081
+  - http://backend2:8082
+  - http://backend3:8083

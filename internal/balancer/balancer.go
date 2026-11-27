@@ -13,43 +13,65 @@ import (
 	"distributed-lb/internal/health"
 )
 
-const (
-	maxAttempts         = 3
-	healthCheckInterval = 3 * time.Second
-)
+type Options struct {
+	MaxAttempts         int
+	HealthCheckInterval time.Duration
+	HealthCheckTimeout  time.Duration
+}
+
+func DefaultOptions() Options {
+	return Options{
+		MaxAttempts:         3,
+		HealthCheckInterval: 3 * time.Second,
+		HealthCheckTimeout:  2 * time.Second,
+	}
+}
 
 type Balancer struct {
 	servers []*health.Backend
+	options Options
 
 	counter uint64
 
 	selectionMu sync.Mutex
-
-	stopCh    chan struct{}
-	monitorWg sync.WaitGroup
-	closeOnce sync.Once
+	stopCh      chan struct{}
+	monitorWg   sync.WaitGroup
+	closeOnce   sync.Once
 }
 
 func New(backendURLs []string) (*Balancer, error) {
+	return NewWithOptions(backendURLs, DefaultOptions())
+}
+
+func NewWithOptions(
+	backendURLs []string,
+	options Options,
+) (*Balancer, error) {
+	if options.MaxAttempts < 1 {
+		return nil, fmt.Errorf("max attempts must be at least 1")
+	}
+
+	if options.HealthCheckInterval <= 0 ||
+		options.HealthCheckTimeout <= 0 {
+		return nil, fmt.Errorf("health check durations must be positive")
+	}
+
 	b := &Balancer{
-		stopCh: make(chan struct{}),
+		stopCh:  make(chan struct{}),
+		options: options,
 	}
 
 	for _, address := range backendURLs {
-		target, err := url.Parse(address)
-		if err != nil {
-			return nil, fmt.Errorf("invalid backend URL %s: %w", address, err)
-		}
-
-		if target.Scheme == "" || target.Host == "" {
+		target, err := url.ParseRequestURI(address)
+		if err != nil || target.Hostname() == "" ||
+			target.Port() == "" ||
+			(target.Scheme != "http" && target.Scheme != "https") {
 			return nil, fmt.Errorf("invalid backend URL: %s", address)
 		}
 
-		backend := &health.Backend{
-			URL: address,
-		}
+		backend := &health.Backend{URL: address}
 
-		alive := backend.Check()
+		alive := backend.CheckWithTimeout(options.HealthCheckTimeout)
 
 		log.Printf("Backend registered: %s alive=%t", address, alive)
 
@@ -67,7 +89,7 @@ func New(backendURLs []string) (*Balancer, error) {
 func (b *Balancer) monitorBackend(server *health.Backend) {
 	defer b.monitorWg.Done()
 
-	ticker := time.NewTicker(healthCheckInterval)
+	ticker := time.NewTicker(b.options.HealthCheckInterval)
 	defer ticker.Stop()
 
 	for {
@@ -78,7 +100,9 @@ func (b *Balancer) monitorBackend(server *health.Backend) {
 
 		case <-ticker.C:
 			wasAlive := server.IsAlive()
-			isAlive := server.Check()
+			isAlive := server.CheckWithTimeout(
+				b.options.HealthCheckTimeout,
+			)
 
 			if !wasAlive && isAlive {
 				log.Printf("BACKEND RECOVERED: %s", server.URL)
@@ -91,14 +115,11 @@ func (b *Balancer) monitorBackend(server *health.Backend) {
 	}
 }
 
-// Close stops and waits for all background health monitors.
 func (b *Balancer) Close() {
 	b.closeOnce.Do(func() {
 		log.Println("Stopping load balancer background workers...")
-
 		close(b.stopCh)
 		b.monitorWg.Wait()
-
 		log.Println("All background workers stopped.")
 	})
 }
@@ -117,7 +138,6 @@ func (b *Balancer) Stats() []health.Stats {
 func (b *Balancer) selectBackend(
 	attempted map[*health.Backend]bool,
 ) *health.Backend {
-
 	b.selectionMu.Lock()
 	defer b.selectionMu.Unlock()
 
@@ -163,7 +183,7 @@ func (b *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	retryAllowed := r.Method == http.MethodGet ||
 		r.Method == http.MethodHead
 
-	attemptLimit := maxAttempts
+	attemptLimit := b.options.MaxAttempts
 
 	if !retryAllowed {
 		attemptLimit = 1
@@ -192,15 +212,16 @@ func (b *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		attempted[server] = true
 
+		var proxyErr error
+
 		func() {
 			defer server.DecrActiveConn()
 
 			target, err := url.Parse(server.URL)
 			if err != nil {
+				proxyErr = err
 				server.IncrErrors()
 				server.SetAlive(false)
-
-				log.Printf("Invalid backend URL %s: %v", server.URL, err)
 				return
 			}
 
@@ -214,8 +235,6 @@ func (b *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			proxy := httputil.NewSingleHostReverseProxy(target)
 
-			var proxyErr error
-
 			proxy.ErrorHandler = func(
 				rw http.ResponseWriter,
 				req *http.Request,
@@ -227,28 +246,24 @@ func (b *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			server.IncrRequests()
 			proxy.ServeHTTP(w, r)
 
-			if proxyErr == nil {
-				return
+			if proxyErr != nil {
+				server.IncrErrors()
+				server.SetAlive(false)
+				log.Printf("Backend %s failed: %v", target.Host, proxyErr)
 			}
-
-			server.IncrErrors()
-
-			log.Printf("Backend %s failed: %v", target.Host, proxyErr)
-			server.SetAlive(false)
 		}()
 
 		if r.Context().Err() != nil {
 			return
 		}
 
-		if !serverHealthyForAttempt(attempted) {
-			if attempt < attemptLimit {
-				log.Println("Retrying with another backend...")
-			}
-			continue
+		if proxyErr == nil {
+			return
 		}
 
-		return
+		if attempt < attemptLimit {
+			log.Println("Retrying with another backend...")
+		}
 	}
 
 	http.Error(
@@ -256,16 +271,4 @@ func (b *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"Unable to reach a healthy backend",
 		http.StatusBadGateway,
 	)
-}
-
-func serverHealthyForAttempt(
-	attempted map[*health.Backend]bool,
-) bool {
-	for server := range attempted {
-		if server.IsAlive() {
-			return true
-		}
-	}
-
-	return false
 }

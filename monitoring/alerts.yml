@@ -1,9 +1,16 @@
-
 groups:
   - name: distributed_lb_alerts
     rules:
 
-      # Alert when a backend goes offline
+      - alert: LoadBalancerDown
+        expr: up{job="distributed-load-balancer"} == 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Load balancer is DOWN"
+          description: "Prometheus cannot scrape the load balancer."
+
       - alert: BackendDown
         expr: backend_health == 0
         for: 15s
@@ -13,7 +20,6 @@ groups:
           summary: "Backend is DOWN"
           description: "Backend {{ $labels.backend }} is unhealthy."
 
-      # Alert when all backends are offline
       - alert: AllBackendsDown
         expr: sum(backend_health) == 0
         for: 10s
@@ -23,17 +29,15 @@ groups:
           summary: "ALL BACKENDS ARE DOWN"
           description: "The load balancer has no healthy backends."
 
-      # Alert when backend errors increase
       - alert: HighBackendErrors
-        expr: increase(backend_errors[5m]) > 5
+        expr: delta(backend_errors[5m]) > 5
         for: 1m
         labels:
           severity: warning
         annotations:
           summary: "High backend errors"
-          description: "Backend {{ $labels.backend }} has accumulated more than 5 errors in 5 minutes."
+          description: "Backend {{ $labels.backend }} has accumulated more than 5 additional errors."
 
-      # Alert when HTTP 5xx responses exceed 5%
       - alert: HighHTTPErrorRate
         expr: |
           sum(rate(http_requests_total{status=~"5.."}[5m]))
@@ -47,7 +51,6 @@ groups:
           summary: "High HTTP error rate"
           description: "More than 5% of HTTP requests are failing."
 
-      # Alert when response time becomes too high
       - alert: HighLatency
         expr: |
           histogram_quantile(

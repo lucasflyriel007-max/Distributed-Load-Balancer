@@ -1,0 +1,12 @@
+
+server:
+  port: 8080
+
+balancer:
+  max_attempts: 3
+  health_check_interval: 3s
+
+backends:
+  - http://localhost:8081
+  - http://localhost:8082
+  - http://localhost:8083

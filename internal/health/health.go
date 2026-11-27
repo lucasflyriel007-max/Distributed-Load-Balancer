@@ -25,21 +25,15 @@ type Stats struct {
 	ActiveConn int64  `json:"active_connections"`
 }
 
-var healthClient = &http.Client{
-	Timeout: 2 * time.Second,
-}
-
 func (b *Backend) SetAlive(alive bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
 	b.Alive = alive
 }
 
 func (b *Backend) IsAlive() bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-
 	return b.Alive
 }
 
@@ -73,13 +67,18 @@ func (b *Backend) Stats() Stats {
 	}
 }
 
-// Check verifies whether the backend is healthy.
-// It automatically marks the backend alive or dead.
 func (b *Backend) Check() bool {
+	return b.CheckWithTimeout(2 * time.Second)
+}
+
+func (b *Backend) CheckWithTimeout(timeout time.Duration) bool {
+	client := &http.Client{
+		Timeout: timeout,
+	}
+
 	healthURL := strings.TrimRight(b.URL, "/") + "/health"
 
-	resp, err := healthClient.Get(healthURL)
-
+	resp, err := client.Get(healthURL)
 	if err != nil {
 		b.SetAlive(false)
 		return false
@@ -88,7 +87,6 @@ func (b *Backend) Check() bool {
 	defer resp.Body.Close()
 
 	alive := resp.StatusCode == http.StatusOK
-
 	b.SetAlive(alive)
 
 	return alive
